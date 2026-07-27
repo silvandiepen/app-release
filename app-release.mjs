@@ -2,7 +2,7 @@
 
 import { existsSync, mkdirSync, readFileSync, copyFileSync, rmSync, writeFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 
 const repoRoot = process.env.APP_RELEASE_REPO_ROOT
@@ -873,6 +873,15 @@ function macosExecutablePath(config, args) {
   return executable ? join(app, "Contents/MacOS", executable) : fallback;
 }
 
+// Extra `KEY=VALUE` xcodebuild settings from `screenshots.buildSettings`. Capturing
+// macOS screenshots needs an app that launches straight from disk, which on a machine
+// with no signing identity in the keychain means CODE_SIGNING_ALLOWED=NO.
+function screenshotBuildSettingArgs(config) {
+  const settings = config.screenshots?.buildSettings;
+  if (!settings) { return []; }
+  return Object.entries(settings).map(([key, value]) => `${key}=${value}`);
+}
+
 function buildMacosApp(config, args) {
   const quietBuild = config.screenshots?.quietBuild ?? true;
   run("xcodebuild", [
@@ -882,27 +891,48 @@ function buildMacosApp(config, args) {
     "-scheme", config.scheme,
     "-configuration", config.screenshots?.configuration ?? "Debug",
     "-destination", "platform=macOS",
-    "-derivedDataPath", derivedPath(config, "screenshots-derived-data")
+    "-derivedDataPath", derivedPath(config, "screenshots-derived-data"),
+    ...screenshotBuildSettingArgs(config)
   ], { dryRun: args.dryRun });
 }
 
+// PIDs currently running a given app executable, newest last.
+function macosRunningPids(executable) {
+  const result = spawnSync("/usr/bin/pgrep", ["-f", executable], { encoding: "utf8" });
+  if (result.status !== 0) { return []; }
+  return result.stdout.split("\n").map((line) => Number(line.trim())).filter(Boolean);
+}
+
+// Launch through LaunchServices rather than exec'ing the binary. Spawning the
+// executable directly leaves the process running without ever creating a window on
+// some machines, so window capture then times out. `open` always gives the app a
+// proper GUI session; the trade-off is that it returns its own pid, so the app's
+// real pid has to be resolved by diffing the running set.
 function launchMacosApp(config, args, launchEnv, launchArgs) {
+  const appPath = macosAppPath(config);
   const executable = macosExecutablePath(config, args);
+  const openArgs = ["-n"];
+  for (const [key, value] of Object.entries(launchEnv ?? {})) {
+    openArgs.push("--env", `${key}=${value}`);
+  }
+  openArgs.push(appPath);
+  if (launchArgs?.length) { openArgs.push("--args", ...launchArgs); }
+
   if (args.dryRun) {
-    run(executable, launchArgs, { dryRun: true, env: launchEnv });
+    run("open", openArgs, { dryRun: true });
     return 0;
   }
-  const child = spawn(executable, launchArgs, {
-    cwd: repoRoot,
-    env: { ...process.env, ...launchEnv },
-    detached: true,
-    stdio: "ignore"
-  });
-  if (!child.pid) {
-    throw new Error(`Could not launch macOS app executable: ${executable}`);
+
+  const before = new Set(macosRunningPids(executable));
+  run("open", openArgs, { capture: true });
+
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    const fresh = macosRunningPids(executable).filter((pid) => !before.has(pid));
+    if (fresh.length) { return fresh[fresh.length - 1]; }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
   }
-  child.unref();
-  return child.pid;
+  throw new Error(`Could not launch macOS app: ${appPath}`);
 }
 
 function quitMacosApp(config, args, pid) {
