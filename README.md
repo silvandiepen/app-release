@@ -49,13 +49,15 @@ npx -p @sil/app-release app-release-all --mode promo-video --apps chess,reversi
 - `screenshots`: build the simulator app and capture configured screenshots.
 - `site-screenshots`: capture screenshots into `site/public/screenshots/apps/<app>`.
 - `promo-video` / `promo-videos` / `videos`: record or compose promo/App Preview videos.
-- `archive`: create an Xcode archive and optional IPA export.
-- `upload-build`: upload a configured IPA with `xcrun altool`.
+- `archive`: create an Xcode archive and optional IPA/PKG/APP export.
+- `package`: macOS only. Wrap the exported app in a `.pkg` or `.dmg`.
+- `notarize`: macOS only. Submit with `xcrun notarytool` and staple the ticket.
+- `upload-build`: upload a configured IPA (iOS) or PKG (macOS) with `xcrun altool`.
 - `prepare-metadata`: export repo-owned metadata JSON to Fastlane Deliver format.
 - `upload-metadata`: upload metadata with Fastlane Deliver.
 - `prepare-screenshots`: copy screenshots into Fastlane Deliver screenshot layout.
 - `upload-screenshots`: upload screenshots with Fastlane Deliver.
-- `distribute`: upload build, metadata, and screenshots.
+- `distribute`: upload build, metadata, and screenshots. On macOS Developer ID: package and notarize.
 - `all`: validate, screenshots, archive, prepare metadata, prepare screenshots.
 
 Every runnable mode checks its own requirements before doing work. Missing tools, paths, environment variables, or config fields are reported per module, for example `screenshots`, `promo-video`, `archive`, or `upload-metadata`.

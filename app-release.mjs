@@ -25,13 +25,15 @@ Modes:
   promo-video          Build simulator/app preview videos.
   promo-videos         Alias for promo-video.
   videos               Alias for promo-video.
-  archive              Create an archive and optional IPA export.
-  upload-build         Upload a configured IPA with xcrun altool.
+  archive              Create an archive and optional IPA/PKG/APP export.
+  package              macOS only. Wrap the exported app in a .pkg or .dmg.
+  notarize             macOS only. Submit with notarytool and staple the ticket.
+  upload-build         Upload a configured IPA (iOS) or PKG (macOS) with xcrun altool.
   prepare-metadata     Export repo-owned metadata JSON to Fastlane Deliver format.
   upload-metadata      Upload metadata with Fastlane Deliver.
   prepare-screenshots  Copy screenshots into a Fastlane Deliver-compatible folder.
   upload-screenshots   Run fastlane deliver for screenshots only.
-  distribute           Upload build and screenshots.
+  distribute           Upload build and screenshots. On macOS Developer ID: package and notarize.
   all                  validate, screenshots, archive, prepare-screenshots.
 
 Flags:
@@ -112,10 +114,22 @@ function commandString(command, args) {
   return [command, ...args.map(shellQuote)].join(" ");
 }
 
+// Keeps secrets passed as command arguments (notarytool app-specific passwords)
+// out of the echoed command line. `options.redact` is opt-in, so commands that
+// never handle secrets print exactly as before.
+function redactSecrets(text, secrets) {
+  let output = text;
+  for (const secret of secrets ?? []) {
+    if (!secret) { continue; }
+    output = output.replaceAll(String(secret), "***");
+  }
+  return output;
+}
+
 function run(command, args = [], options = {}) {
   const cwd = options.cwd ?? repoRoot;
   const env = { ...process.env, ...(options.env ?? {}) };
-  console.log(`\n$ ${commandString(command, args)}`);
+  console.log(`\n$ ${redactSecrets(commandString(command, args), options.redact)}`);
   if (options.dryRun) {
     return { stdout: "", stderr: "", status: 0 };
   }
@@ -169,6 +183,20 @@ function platformFor(config) {
   return platform === "macos" || platform === "mac" ? "macos" : "ios";
 }
 
+// Distribution method for the exported artifact. Mirrors the `method` key of the
+// export options plist. `app-store-connect` is the default, so configs that never
+// set it keep the current App Store behavior.
+function archiveMethod(config) {
+  const method = String(config.archive?.method ?? "app-store-connect").toLowerCase();
+  return method === "developer-id" || method === "developer_id" || method === "developerid"
+    ? "developer-id"
+    : "app-store-connect";
+}
+
+function isMacosDeveloperId(config) {
+  return platformFor(config) === "macos" && archiveMethod(config) === "developer-id";
+}
+
 function simulatorAppPath(config) {
   return join(derivedPath(config, "screenshots-derived-data"), "Build/Products/Debug-iphonesimulator", `${appProductName(config)}.app`);
 }
@@ -186,13 +214,15 @@ function runValidation(config, args) {
 
 function preflight(config, args) {
   const exportOptions = config.archive?.exportOptionsPlist ? pathFromRepo(config.archive.exportOptionsPlist) : null;
-  const ipa = expandPath(config.upload?.ipaPath ?? config.archive?.ipaPath ?? exportedIpaPath(config));
+  const platform = platformFor(config);
+  const artifact = uploadArtifactPath(config);
   const appleId = config.upload?.appleId ?? config.appleId;
   const apiKeyEnv = config.upload?.apiKeyEnv ?? "APP_STORE_CONNECT_API_KEY_ID";
   const apiIssuerEnv = config.upload?.apiIssuerEnv ?? "APP_STORE_CONNECT_API_ISSUER_ID";
 
   const rows = [
     ["app", config.app],
+    ["platform", platform],
     ["scheme", config.scheme],
     ["bundleId", config.bundleId],
     ["project", existsSync(projectPath(config)) ? "ok" : `missing: ${projectPath(config)}`],
@@ -204,7 +234,14 @@ function preflight(config, args) {
     ["screenshots.jobsPerDevice", String(countScreenshotJobsPerDevice(config))],
     ["screenshots.budgetPerDevice", String(config.screenshots?.scenarioBudgetPerDevice ?? "not set")],
     ["archive.exportOptionsPlist", exportOptions ? (existsSync(exportOptions) ? `ok: ${exportOptions}` : `missing: ${exportOptions}`) : "missing"],
-    ["upload.ipaPath", ipa],
+    ...(platform === "macos" ? [
+      ["archive.method", archiveMethod(config)],
+      ["archive.package.format", packageFormat(config)],
+      ["archive.package.path", packagedArtifactPath(config) ?? "not configured"],
+      ["notarization.target", notarizationTargetPath(config)],
+      ["notarization.auth", notarizationCredentialRequirements(config, "notarize").length === 0 ? "ok" : "missing"]
+    ] : []),
+    [platform === "macos" ? "upload.artifactPath" : "upload.ipaPath", artifact],
     ["upload.appleId", appleId ? String(appleId) : "missing"],
     [apiKeyEnv, process.env[apiKeyEnv] ? "set" : "missing"],
     [apiIssuerEnv, process.env[apiIssuerEnv] ? "set" : "missing"],
@@ -255,6 +292,23 @@ function checkCommand(issues, module, command, hint) {
 function checkPath(issues, module, label, value) {
   if (!value || !existsSync(value)) {
     addIssue(issues, module, "file", `${label} not found: ${value ?? "not configured"}`);
+  }
+}
+
+// notarytool and stapler ship inside Xcode instead of on PATH, so they are
+// resolved through xcrun rather than `command -v`.
+function xcrunToolExists(tool) {
+  const result = spawnSync("/usr/bin/xcrun", ["--find", tool], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    stdio: "pipe"
+  });
+  return result.status === 0;
+}
+
+function checkXcrunTool(issues, module, tool, hint) {
+  if (!xcrunToolExists(tool)) {
+    addIssue(issues, module, "dependency", `Missing xcrun tool: ${tool}${hint ? ` (${hint})` : ""}`);
   }
 }
 
@@ -347,9 +401,79 @@ function uploadBuildRequirements(config, args) {
   if (!process.env[apiIssuerEnv]) {
     addIssue(issues, module, "config", `Missing environment variable: ${apiIssuerEnv}`);
   }
-  const ipa = expandPath(upload.ipaPath ?? config.archive?.ipaPath ?? exportedIpaPath(config));
+  if (isMacosDeveloperId(config)) {
+    addIssue(issues, module, "config", "upload-build needs archive.method app-store-connect; Developer ID builds are distributed with notarize.");
+  }
+  const artifact = uploadArtifactPath(config);
   if (!args.dryRun) {
-    checkPath(issues, module, "IPA", ipa);
+    checkPath(issues, module, uploadArtifactLabel(config), artifact);
+  }
+  return issues;
+}
+
+function packageRequirements(config, args, options = {}) {
+  const module = "package";
+  const issues = [];
+  const format = packageFormat(config);
+  if (format === "none") { return issues; }
+  if (platformFor(config) !== "macos") {
+    addIssue(issues, module, "config", "archive.package is only supported for platform macos.");
+    return issues;
+  }
+  if (format === "pkg") {
+    checkCommand(issues, module, "productbuild", "install Xcode command line tools");
+  } else if (format === "dmg") {
+    checkCommand(issues, module, "hdiutil", "built into macOS");
+  } else {
+    addIssue(issues, module, "config", `Unknown archive.package.format: ${format}`);
+  }
+  if (!args.dryRun && !options.sourceWillBeGenerated) {
+    checkPath(issues, module, "package source", packageSourcePath(config));
+  }
+  return issues;
+}
+
+function notarizationCredentialRequirements(config, module) {
+  const issues = [];
+  const notarization = config.notarization ?? {};
+  if (notarization.keychainProfile) { return issues; }
+
+  if (notarization.apiKeyPath) {
+    const apiKeyEnv = notarization.apiKeyEnv ?? "APP_STORE_CONNECT_API_KEY_ID";
+    const apiIssuerEnv = notarization.apiIssuerEnv ?? "APP_STORE_CONNECT_API_ISSUER_ID";
+    checkPath(issues, module, "notarization.apiKeyPath", expandPath(notarization.apiKeyPath));
+    if (!process.env[apiKeyEnv]) {
+      addIssue(issues, module, "config", `Missing environment variable: ${apiKeyEnv}`);
+    }
+    if (!process.env[apiIssuerEnv]) {
+      addIssue(issues, module, "config", `Missing environment variable: ${apiIssuerEnv}`);
+    }
+    return issues;
+  }
+
+  const passwordEnv = notarization.passwordEnv ?? "APP_RELEASE_NOTARY_PASSWORD";
+  if (!notarization.appleId || !notarization.teamId || !process.env[passwordEnv]) {
+    addIssue(issues, module, "config", notarizationCredentialsError(passwordEnv));
+  }
+  return issues;
+}
+
+function notarizeRequirements(config, args, options = {}) {
+  const module = "notarize";
+  const issues = [];
+  if (platformFor(config) !== "macos") {
+    addIssue(issues, module, "config", "notarize is only supported for platform macos.");
+    return issues;
+  }
+  checkCommand(issues, module, "xcrun", "install Xcode command line tools");
+  checkXcrunTool(issues, module, "notarytool", "included with Xcode 13 and later");
+  checkXcrunTool(issues, module, "stapler", "included with Xcode command line tools");
+  if (notarizationTargetPath(config).endsWith(".app")) {
+    checkCommand(issues, module, "ditto", "built into macOS");
+  }
+  issues.push(...notarizationCredentialRequirements(config, module));
+  if (!args.dryRun && !options.artifactWillBeGenerated) {
+    checkPath(issues, module, "notarization artifact", notarizationTargetPath(config));
   }
   return issues;
 }
@@ -425,6 +549,10 @@ function requirementsForMode(config, args, mode) {
     return promoVideoRequirements(config);
   case "archive":
     return archiveRequirements(config);
+  case "package":
+    return packageRequirements(config, args);
+  case "notarize":
+    return notarizeRequirements(config, args);
   case "upload-build":
     return uploadBuildRequirements(config, args);
   case "prepare-metadata":
@@ -436,6 +564,12 @@ function requirementsForMode(config, args, mode) {
   case "upload-screenshots":
     return uploadScreenshotsRequirements(config, args);
   case "distribute":
+    if (isMacosDeveloperId(config)) {
+      return dedupeIssues([
+        ...packageRequirements(config, args),
+        ...notarizeRequirements(config, args, { artifactWillBeGenerated: packageFormat(config) !== "none" })
+      ]);
+    }
     return dedupeIssues([
       ...uploadBuildRequirements(config, args),
       ...uploadMetadataRequirements(config),
@@ -448,11 +582,14 @@ function requirementsForMode(config, args, mode) {
       ...archiveRequirements(config),
       ...metadataRequirements(config),
       ...prepareScreenshotsRequirements(config, args, "prepare-screenshots", { sourceWillBeGenerated: true }),
-      ...(args.upload ? [
+      ...(args.upload ? (isMacosDeveloperId(config) ? [
+        ...packageRequirements(config, args, { sourceWillBeGenerated: true }),
+        ...notarizeRequirements(config, args, { artifactWillBeGenerated: true })
+      ] : [
         ...uploadBuildRequirements(config, args),
         ...uploadMetadataRequirements(config),
         ...uploadScreenshotsRequirements(config, args, { sourceWillBeGenerated: true })
-      ] : [])
+      ]) : [])
     ]);
   default:
     return [];
@@ -476,6 +613,7 @@ function printRequirementSummary(config, args) {
     "screenshots",
     "promo-video",
     "archive",
+    ...(platformFor(config) === "macos" ? ["package", "notarize"] : []),
     "prepare-metadata",
     "prepare-screenshots",
     "upload-build",
@@ -1654,27 +1792,70 @@ function archivePath(config) {
   return expandPath(config.archive?.archivePath ?? `/tmp/app-release-${config.app}/${config.scheme}.xcarchive`);
 }
 
+function exportDir(config) {
+  return expandPath(config.archive?.exportPath ?? `/tmp/app-release-${config.app}/export`);
+}
+
 function exportedIpaPath(config) {
-  const exportPath = expandPath(config.archive?.exportPath ?? `/tmp/app-release-${config.app}/export`);
+  const exportPath = exportDir(config);
   return config.archive?.ipaPath ? expandPath(config.archive.ipaPath) : join(exportPath, `${appProductName(config)}.ipa`);
+}
+
+// Extension written by `xcodebuild -exportArchive`: iOS always exports an `.ipa`,
+// macOS exports a `.pkg` for App Store Connect and a bare `.app` for Developer ID.
+function exportedArtifactExtension(config) {
+  if (platformFor(config) !== "macos") { return "ipa"; }
+  return archiveMethod(config) === "developer-id" ? "app" : "pkg";
+}
+
+function exportedArtifactPath(config) {
+  if (platformFor(config) !== "macos") { return exportedIpaPath(config); }
+  if (config.archive?.artifactPath) { return expandPath(config.archive.artifactPath); }
+  return join(exportDir(config), `${appProductName(config)}.${exportedArtifactExtension(config)}`);
+}
+
+function uploadArtifactPath(config) {
+  const upload = config.upload ?? {};
+  return expandPath(upload.artifactPath ?? upload.ipaPath ?? config.archive?.ipaPath ?? exportedArtifactPath(config));
+}
+
+function uploadArtifactLabel(config) {
+  return platformFor(config) === "macos" ? "PKG" : "IPA";
+}
+
+// Extra `KEY=VALUE` xcodebuild settings from `archive.buildSettings`, mirroring
+// `screenshots.buildSettings`. Useful for pinning DEVELOPMENT_TEAM or a signing
+// identity without editing the Xcode project.
+function archiveBuildSettingArgs(config) {
+  const settings = config.archive?.buildSettings;
+  if (!settings) { return []; }
+  return Object.entries(settings).map(([key, value]) => `${key}=${value}`);
 }
 
 function createArchive(config, args) {
   requireFields(config, ["app", "scheme", "project"]);
-  runXcodegen(config, args);
+  const macos = platformFor(config) === "macos";
+  // macOS configs are not required to define `iosDir`, and there is no XcodeGen
+  // step for them, so the archive runs from the repo root like the macOS
+  // screenshot build does.
+  const cwd = macos ? repoRoot : iosDir(config);
+  if (!macos) {
+    runXcodegen(config, args);
+  }
   run("xcodebuild", [
     "archive",
     "-project", projectPath(config),
     "-scheme", config.scheme,
     "-configuration", config.archive?.configuration ?? "Release",
-    "-destination", "generic/platform=iOS",
+    "-destination", macos ? "generic/platform=macOS" : "generic/platform=iOS",
     "-archivePath", archivePath(config),
     "-derivedDataPath", derivedPath(config, "archive-derived-data"),
-    ...(config.archive?.allowProvisioningUpdates ? ["-allowProvisioningUpdates"] : [])
-  ], { cwd: iosDir(config), dryRun: args.dryRun });
+    ...(config.archive?.allowProvisioningUpdates ? ["-allowProvisioningUpdates"] : []),
+    ...archiveBuildSettingArgs(config)
+  ], { cwd, dryRun: args.dryRun });
 
   if (config.archive?.exportOptionsPlist) {
-    const exportPath = expandPath(config.archive.exportPath ?? `/tmp/app-release-${config.app}/export`);
+    const exportPath = exportDir(config);
     rmSync(exportPath, { recursive: true, force: true });
     mkdirSync(exportPath, { recursive: true });
     run("xcodebuild", [
@@ -1683,10 +1864,161 @@ function createArchive(config, args) {
       "-exportPath", exportPath,
       "-exportOptionsPlist", pathFromRepo(config.archive.exportOptionsPlist),
       ...(config.archive?.allowProvisioningUpdates ? ["-allowProvisioningUpdates"] : [])
-    ], { cwd: iosDir(config), dryRun: args.dryRun });
+    ], { cwd, dryRun: args.dryRun });
   } else {
-    console.log("\nNo archive.exportOptionsPlist configured, so no IPA was exported.");
+    console.log(`\nNo archive.exportOptionsPlist configured, so no ${macos ? exportedArtifactExtension(config).toUpperCase() : "IPA"} was exported.`);
   }
+}
+
+function packageFormat(config) {
+  return String(config.archive?.package?.format ?? "none").toLowerCase();
+}
+
+function packagedArtifactPath(config) {
+  const packaging = config.archive?.package ?? {};
+  const format = packageFormat(config);
+  if (format === "none") { return null; }
+  if (packaging.outputPath) { return expandPath(packaging.outputPath); }
+  return join(exportDir(config), `${appProductName(config)}.${format}`);
+}
+
+function packageSourcePath(config) {
+  return expandPath(config.archive?.package?.sourcePath ?? exportedArtifactPath(config));
+}
+
+// Wraps the exported `.app` in an installer package. `productbuild` builds the
+// App Store style `.pkg`; `hdiutil` builds the Developer ID style `.dmg`.
+function packageBuild(config, args) {
+  const format = packageFormat(config);
+  if (format === "none") {
+    console.log("\nNo archive.package.format configured, so no package was created.");
+    return null;
+  }
+  if (platformFor(config) !== "macos") {
+    throw new Error("archive.package is only supported for platform macos.");
+  }
+
+  const packaging = config.archive?.package ?? {};
+  const source = packageSourcePath(config);
+  const target = packagedArtifactPath(config);
+  if (!existsSync(source) && !args.dryRun) {
+    throw new Error(`Package source not found: ${source}`);
+  }
+  if (!args.dryRun) {
+    mkdirSync(dirname(target), { recursive: true });
+    rmSync(target, { force: true });
+  }
+
+  if (format === "pkg") {
+    run("productbuild", [
+      "--component", source, packaging.installLocation ?? "/Applications",
+      ...(packaging.installerIdentity ? ["--sign", packaging.installerIdentity] : []),
+      target
+    ], { dryRun: args.dryRun });
+  } else if (format === "dmg") {
+    run("hdiutil", [
+      "create",
+      "-volname", packaging.volumeName ?? appProductName(config),
+      "-srcfolder", source,
+      "-ov",
+      "-format", packaging.diskImageFormat ?? "UDZO",
+      target
+    ], { dryRun: args.dryRun });
+  } else {
+    throw new Error(`Unknown archive.package.format: ${format}`);
+  }
+
+  console.log(`\nPackage written to ${target}`);
+  return target;
+}
+
+// The artifact handed to notarytool. Defaults to the package when one is
+// configured, otherwise the exported artifact.
+function notarizationTargetPath(config) {
+  const notarization = config.notarization ?? {};
+  if (notarization.artifactPath) { return expandPath(notarization.artifactPath); }
+  return packagedArtifactPath(config) ?? exportedArtifactPath(config);
+}
+
+function notarizationStaplePath(config) {
+  const notarization = config.notarization ?? {};
+  return expandPath(notarization.staplePath ?? notarizationTargetPath(config));
+}
+
+function notarizationCredentialsError(passwordEnv) {
+  return `Missing notarization credentials. Set notarization.keychainProfile, notarization.apiKeyPath, or notarization.appleId + notarization.teamId + ${passwordEnv}.`;
+}
+
+// Credentials come from config the same way the upload path takes them: literal
+// identifiers in the config, secrets from named environment variables.
+function notarizationAuthArgs(config) {
+  const notarization = config.notarization ?? {};
+  if (notarization.keychainProfile) {
+    return { args: ["--keychain-profile", notarization.keychainProfile], redact: [] };
+  }
+
+  const apiKeyEnv = notarization.apiKeyEnv ?? "APP_STORE_CONNECT_API_KEY_ID";
+  const apiIssuerEnv = notarization.apiIssuerEnv ?? "APP_STORE_CONNECT_API_ISSUER_ID";
+  if (notarization.apiKeyPath) {
+    const apiKey = process.env[apiKeyEnv];
+    const issuer = process.env[apiIssuerEnv];
+    if (!apiKey || !issuer) {
+      throw new Error(`Missing App Store Connect API env vars: ${apiKeyEnv} and ${apiIssuerEnv}`);
+    }
+    return {
+      args: ["--key", expandPath(notarization.apiKeyPath), "--key-id", apiKey, "--issuer", issuer],
+      redact: []
+    };
+  }
+
+  const passwordEnv = notarization.passwordEnv ?? "APP_RELEASE_NOTARY_PASSWORD";
+  const password = process.env[passwordEnv];
+  if (notarization.appleId && notarization.teamId && password) {
+    return {
+      args: ["--apple-id", String(notarization.appleId), "--team-id", String(notarization.teamId), "--password", password],
+      redact: [password]
+    };
+  }
+  throw new Error(notarizationCredentialsError(passwordEnv));
+}
+
+// notarytool only accepts .zip, .pkg, and .dmg, so a bare .app is zipped first.
+// The ticket is still stapled onto the .app itself.
+function zipForNotarization(config, args, appPath) {
+  const zipPath = join(dirname(appPath), `${appProductName(config)}.zip`);
+  if (!args.dryRun) {
+    rmSync(zipPath, { force: true });
+  }
+  run("ditto", ["-c", "-k", "--keepParent", appPath, zipPath], { dryRun: args.dryRun });
+  return zipPath;
+}
+
+function notarizeBuild(config, args) {
+  if (platformFor(config) !== "macos") {
+    throw new Error("notarize is only supported for platform macos.");
+  }
+
+  const notarization = config.notarization ?? {};
+  const target = notarizationTargetPath(config);
+  if (!existsSync(target) && !args.dryRun) {
+    throw new Error(`Notarization artifact not found: ${target}`);
+  }
+
+  const submission = target.endsWith(".app") ? zipForNotarization(config, args, target) : target;
+  const auth = notarizationAuthArgs(config);
+  run("xcrun", [
+    "notarytool",
+    "submit", submission,
+    ...auth.args,
+    "--wait",
+    ...(notarization.timeout ? ["--timeout", String(notarization.timeout)] : [])
+  ], { dryRun: args.dryRun, redact: auth.redact });
+
+  if (notarization.staple === false) {
+    console.log("\nnotarization.staple is false, so no ticket was stapled.");
+    return;
+  }
+  run("xcrun", ["stapler", "staple", notarizationStaplePath(config)], { dryRun: args.dryRun });
 }
 
 function uploadBuild(config, args) {
@@ -1697,16 +2029,16 @@ function uploadBuild(config, args) {
     throw new Error(`Missing App Store Connect API env vars: ${upload.apiKeyEnv ?? "APP_STORE_CONNECT_API_KEY_ID"} and ${upload.apiIssuerEnv ?? "APP_STORE_CONNECT_API_ISSUER_ID"}`);
   }
 
-  const ipa = expandPath(upload.ipaPath ?? config.archive?.ipaPath ?? exportedIpaPath(config));
-  if (!existsSync(ipa) && !args.dryRun) {
-    throw new Error(`IPA not found: ${ipa}`);
+  const artifact = uploadArtifactPath(config);
+  if (!existsSync(artifact) && !args.dryRun) {
+    throw new Error(`${uploadArtifactLabel(config)} not found: ${artifact}`);
   }
 
   run("xcrun", [
     "altool",
     "--upload-app",
-    "-f", ipa,
-    "-t", "ios",
+    "-f", artifact,
+    "-t", platformFor(config) === "macos" ? "macos" : "ios",
     "--apiKey", apiKey,
     "--apiIssuer", issuer
   ], { dryRun: args.dryRun });
@@ -1905,6 +2237,12 @@ function main() {
   case "archive":
     createArchive(config, args);
     break;
+  case "package":
+    packageBuild(config, args);
+    break;
+  case "notarize":
+    notarizeBuild(config, args);
+    break;
   case "upload-build":
     uploadBuild(config, args);
     break;
@@ -1921,6 +2259,11 @@ function main() {
     uploadScreenshots(config, args);
     break;
   case "distribute":
+    if (isMacosDeveloperId(config)) {
+      packageBuild(config, args);
+      notarizeBuild(config, args);
+      break;
+    }
     uploadBuild(config, args);
     uploadMetadata(config, args);
     uploadScreenshots(config, args);
@@ -1934,6 +2277,11 @@ function main() {
     prepareMetadataForDeliver(config, args);
     prepareScreenshotsForDeliver(config, args);
     if (args.upload) {
+      if (isMacosDeveloperId(config)) {
+        packageBuild(config, args);
+        notarizeBuild(config, args);
+        break;
+      }
       uploadBuild(config, args);
       uploadMetadata(config, args);
       uploadScreenshots(config, args);

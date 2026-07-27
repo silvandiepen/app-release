@@ -44,6 +44,9 @@ app-release --config apps/<app>/release/ios.json
 - `ios` (default): builds for the iOS Simulator, launches with `xcrun simctl`, and captures with `simctl io screenshot`. Requires `iosDir`, XcodeGen, and a simulator.
 - `macos`: builds for `platform=macOS`, launches the `.app` directly with launch args + environment, and captures each on-screen window with `screencapture`. Does not require a simulator, `iosDir`, or XcodeGen. Requires `xcodebuild` and `screencapture`.
 
+`platform` also selects the release pipeline: see [Archive](#archive) for the archive destination and export
+artifact, and [Notarization](#notarization) for the macOS Developer ID path.
+
 Both platforms share the same `screenshots` config shape (devices, locales, color modes, scenarios, env, launch args). For `macos`, `screenshots.devices` defaults to `[{ "name": "mac", "displayType": "mac" }]` and env vars are passed to the app directly (no `SIMCTL_CHILD_` prefixing).
 
 ## Validation
@@ -304,17 +307,94 @@ Capture segments can also set:
     "exportPath": "/tmp/mazzi-chess/export",
     "ipaPath": "/tmp/mazzi-chess/export/Chess.ipa",
     "exportOptionsPlist": "apps/chess/ios/ExportOptions.plist",
-    "allowProvisioningUpdates": false
+    "allowProvisioningUpdates": false,
+    "method": "app-store-connect",
+    "buildSettings": {}
   }
 }
 ```
 
 - `configuration`: Xcode build configuration. Defaults to `Release`.
 - `archivePath`: target `.xcarchive` path.
-- `exportPath`: IPA export folder.
-- `ipaPath`: explicit IPA path.
-- `exportOptionsPlist`: enables IPA export after archive.
+- `exportPath`: export folder.
+- `ipaPath`: explicit IPA path. iOS only.
+- `exportOptionsPlist`: enables export after archive.
 - `allowProvisioningUpdates`: passes `-allowProvisioningUpdates`.
+- `method`: distribution method. `app-store-connect` (default) or `developer-id`. Must match the `method` key of the export options plist. Only affects macOS; iOS always exports an `.ipa`.
+- `artifactPath`: macOS only. Explicit path to the exported artifact, when the export writes a name other than `<productName>.pkg` / `<productName>.app`.
+- `buildSettings`: extra `KEY=VALUE` settings passed to `xcodebuild archive`, mirroring `screenshots.buildSettings`. Useful for `DEVELOPMENT_TEAM` or a signing identity.
+
+The archive destination follows `platform`:
+
+| `platform` | XcodeGen | `-destination` | working directory | export produces |
+| --- | --- | --- | --- | --- |
+| `ios` (default) | yes | `generic/platform=iOS` | `iosDir` | `<productName>.ipa` |
+| `macos` | no | `generic/platform=macOS` | repo root | `<productName>.pkg` (`app-store-connect`) or `<productName>.app` (`developer-id`) |
+
+### Package
+
+macOS only. Wraps the exported `.app` for the `package` mode.
+
+```json
+{
+  "archive": {
+    "package": {
+      "format": "dmg",
+      "outputPath": "/tmp/mazzi-chess/export/Chess.dmg",
+      "volumeName": "Mazzi Chess",
+      "diskImageFormat": "UDZO",
+      "installerIdentity": "3rd Party Mac Developer Installer: Example (TEAMID)",
+      "installLocation": "/Applications",
+      "sourcePath": "/tmp/mazzi-chess/export/Chess.app"
+    }
+  }
+}
+```
+
+- `format`: `none` (default), `pkg`, or `dmg`. `none` makes `package` a no-op.
+- `outputPath`: package output path. Defaults to `<exportPath>/<productName>.<format>`.
+- `sourcePath`: app bundle to wrap. Defaults to the exported artifact.
+- `volumeName`: `dmg` only. `hdiutil -volname`. Defaults to `productName`.
+- `diskImageFormat`: `dmg` only. `hdiutil -format`. Defaults to `UDZO`.
+- `installerIdentity`: `pkg` only. `productbuild --sign` identity. Unsigned when omitted.
+- `installLocation`: `pkg` only. `productbuild --component` install path. Defaults to `/Applications`.
+
+## Notarization
+
+macOS only. Used by the `notarize` mode and by `distribute` when `archive.method` is `developer-id`.
+
+```json
+{
+  "notarization": {
+    "keychainProfile": "mazzi-notary",
+    "appleId": "dev@example.com",
+    "teamId": "ABCDE12345",
+    "passwordEnv": "APP_RELEASE_NOTARY_PASSWORD",
+    "apiKeyPath": "~/private_keys/AuthKey_ABCDE12345.p8",
+    "apiKeyEnv": "APP_STORE_CONNECT_API_KEY_ID",
+    "apiIssuerEnv": "APP_STORE_CONNECT_API_ISSUER_ID",
+    "artifactPath": "/tmp/mazzi-chess/export/Chess.dmg",
+    "staplePath": "/tmp/mazzi-chess/export/Chess.dmg",
+    "timeout": "30m",
+    "staple": true
+  }
+}
+```
+
+Credentials are resolved in this order, and the first complete set wins:
+
+1. `keychainProfile`: passed as `--keychain-profile`. Create it once with `xcrun notarytool store-credentials`.
+2. `apiKeyPath`: passed as `--key`, together with `--key-id` and `--issuer` read from `apiKeyEnv` and `apiIssuerEnv`. These default to the same environment variables as `upload`.
+3. `appleId` + `teamId` + the app-specific password in `passwordEnv` (defaults to `APP_RELEASE_NOTARY_PASSWORD`): passed as `--apple-id`, `--team-id`, `--password`. The password is redacted from the echoed command.
+
+Other keys:
+
+- `artifactPath`: what to submit. Defaults to the `archive.package` output, or the exported artifact when no package is configured.
+- `staplePath`: what to staple. Defaults to `artifactPath`, except that a zipped `.app` is stapled as the `.app`.
+- `timeout`: passed as `notarytool --timeout`. Omitted when unset.
+- `staple`: set to `false` to submit without running `xcrun stapler staple`.
+
+Submissions always use `--wait`.
 
 ## Upload
 
@@ -331,10 +411,15 @@ Capture segments can also set:
 ```
 
 - `ipaPath`: IPA to upload. Defaults to archive output.
+- `artifactPath`: build to upload on any platform. Takes precedence over `ipaPath`. Defaults to the exported `.pkg` on macOS.
 - `deliverDir`: Fastlane Deliver output root.
 - `appleId`: App Store Connect Apple ID. Falls back to top-level `appleId`.
 - `apiKeyEnv`: environment variable containing the App Store Connect API key ID.
 - `apiIssuerEnv`: environment variable containing the App Store Connect issuer ID.
+
+`upload-build` passes `-t ios` for `platform: "ios"` and `-t macos` for `platform: "macos"`, using the same API key
+credentials on both. It refuses to run when `archive.method` is `developer-id`, because those builds are distributed
+with `notarize` instead of App Store Connect.
 
 ## Multi-App Manifest
 
